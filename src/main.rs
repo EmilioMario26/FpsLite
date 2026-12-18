@@ -5,25 +5,36 @@
 //! - GPU: NVML (nvml.dll from the NVIDIA driver).
 //! - CPU: GetSystemTimes.
 //! - Layered window: click-through, always on top.
-//! - Alt+R shows/hides it. Tray icon to exit.
+//! - Alt+R shows/hides it. No tray icon: quit from Task Manager.
+//! - Fullscreen games: FpsLiteHook.dll is injected and draws the same line
+//!   inside the game's frames (like RTSS), because a window on top of a
+//!   fullscreen game makes DWM compose it and the game stutters.
 #![windows_subsystem = "windows"]
 
-use std::collections::VecDeque;
+mod shared;
+
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Security::Authorization::*;
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::LibraryLoader::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -34,7 +45,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const ID_TOGGLE: usize = 1;
 const ID_EXIT: usize = 2;
 const HOTKEY_ID: i32 = 1;
-const TICK_MS: u32 = 500;
+const TICK_MS: u32 = 1000;
 
 struct Frame {
     pid: u32,
@@ -190,6 +201,136 @@ fn frame_stats() -> (Option<f64>, Option<f64>) {
         Some((fps, lat)) => (Some(fps), lat),
         None => (None, None),
     }
+}
+
+// ---------------------------------------------------------------- in-game overlay
+
+static SHM: AtomicPtr<shared::Shm> = AtomicPtr::new(std::ptr::null_mut());
+/// Processes we already tried to inject (one attempt per process).
+static INJECTED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+
+fn shm() -> Option<&'static shared::Shm> {
+    let p = SHM.load(Ordering::Acquire);
+    (!p.is_null()).then(|| unsafe { &*p })
+}
+
+/// Shared memory the hook in the game reads. FpsLite runs elevated and the game
+/// does not, so the mapping must allow everyone, at medium integrity.
+unsafe fn create_shm() {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(w!("D:(A;;GA;;;WD)S:(ML;;NW;;;LW)"), SDDL_REVISION_1, &mut sd, None)
+        .is_err()
+    {
+        return;
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: FALSE,
+    };
+    let size = std::mem::size_of::<shared::Shm>();
+    let name: Vec<u16> = shared::SHM_NAME.encode_utf16().chain(Some(0)).collect();
+    let Ok(h) = CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&sa), PAGE_READWRITE, 0, size as u32, PCWSTR(name.as_ptr()))
+    else {
+        return;
+    };
+    let view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+    if view.Value.is_null() {
+        return;
+    }
+    let s = view.Value as *mut shared::Shm;
+    (*s).magic.store(shared::MAGIC, Ordering::Release);
+    SHM.store(s, Ordering::Release);
+    // The mapping lives as long as FpsLite: never closed.
+}
+
+/// Publishes the rendered line (premultiplied BGRA) for the hook.
+fn publish(px: &[u32], w: i32, h: i32, margin_x: i32, margin_y: i32) {
+    let Some(s) = shm() else { return };
+    if w as usize > shared::MAX_W || h as usize > shared::MAX_H {
+        return;
+    }
+    let seq = s.seq.load(Ordering::Relaxed);
+    s.seq.store(seq.wrapping_add(1) | 1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
+    s.w.store(w as u32, Ordering::Relaxed);
+    s.h.store(h as u32, Ordering::Relaxed);
+    s.margin_x.store(margin_x as u32, Ordering::Relaxed);
+    s.margin_y.store(margin_y as u32, Ordering::Relaxed);
+    let dst = unsafe { &mut *(s.pixels.as_ptr() as *mut [u32; shared::MAX_W * shared::MAX_H]) };
+    dst[..px.len()].copy_from_slice(px);
+    s.seq.store((seq | 1).wrapping_add(1), Ordering::Release);
+}
+
+/// True if the window covers its whole monitor (fullscreen or borderless).
+unsafe fn is_fullscreen(hwnd: HWND) -> bool {
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_err() {
+        return false;
+    }
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom
+}
+
+/// Loads FpsLiteHook.dll into `pid` with CreateRemoteThread(LoadLibraryW).
+fn inject(pid: u32) {
+    let dll = std::env::current_exe().unwrap().with_file_name("FpsLiteHook.dll");
+    if !dll.exists() {
+        return;
+    }
+    let path: Vec<u16> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let Ok(h) = OpenProcess(
+            PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
+            false,
+            pid,
+        ) else {
+            return;
+        };
+        let bytes = path.len() * 2;
+        let mem = VirtualAllocEx(h, None, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if !mem.is_null() {
+            let k32 = GetModuleHandleW(w!("kernel32.dll")).unwrap_or_default();
+            if WriteProcessMemory(h, mem, path.as_ptr() as *const c_void, bytes, None).is_ok() {
+                if let Some(ll) = GetProcAddress(k32, s!("LoadLibraryW")) {
+                    let start: LPTHREAD_START_ROUTINE = Some(std::mem::transmute(ll));
+                    if let Ok(t) = CreateRemoteThread(h, None, 0, start, Some(mem), 0, None) {
+                        WaitForSingleObject(t, 10_000);
+                        let _ = CloseHandle(t);
+                    }
+                }
+            }
+            let _ = VirtualFreeEx(h, mem, 0, MEM_RELEASE);
+        }
+        let _ = CloseHandle(h);
+    }
+}
+
+/// Injects the hook into the foreground process if it is a fullscreen game
+/// that presents frames. Returns true when the hook draws in it right now.
+unsafe fn ingame(fps: Option<f64>) -> bool {
+    let hwnd = GetForegroundWindow();
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 || pid == GetCurrentProcessId() {
+        return false;
+    }
+    let presents_itself = stats_for(&FRAMES.lock().unwrap(), pid).is_some();
+    if fps.is_some() && presents_itself && is_fullscreen(hwnd) {
+        let mut set = INJECTED.lock().unwrap();
+        if set.get_or_insert_with(HashSet::new).insert(pid) {
+            std::thread::spawn(move || inject(pid));
+        }
+    }
+    shm().is_some_and(|s| {
+        s.hooked_pid.load(Ordering::Relaxed) == pid
+            && GetTickCount64().saturating_sub(s.last_draw.load(Ordering::Relaxed)) < 1500
+    })
 }
 
 // ---------------------------------------------------------------- GPU (NVML)
@@ -374,6 +515,7 @@ unsafe fn paint(hwnd: HWND, items: &[(&str, String)]) {
     let margin = px(14.0);
     let screen_w = GetSystemMetrics(SM_CXSCREEN);
     let dst = POINT { x: screen_w - w - margin, y: px(10.0) };
+    publish(buf, w, h, margin, px(10.0));
     let size = SIZE { cx: w, cy: h };
     let src = POINT::default();
     let blend = BLENDFUNCTION {
@@ -413,15 +555,40 @@ unsafe fn tick(hwnd: HWND) {
         ("CPU", format!("{:.0} %", cpu)),
         ("LAT", lat.map(|v| format!("{:.1} ms", v)).unwrap_or_else(na)),
     ];
-    paint(hwnd, &items);
-    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let text: String = items.iter().map(|(l, v)| format!("{l}{v}")).collect();
+    if LAST_TEXT.lock().unwrap().as_deref() != Some(text.as_str()) {
+        paint(hwnd, &items);
+        *LAST_TEXT.lock().unwrap() = Some(text);
+    }
+    // In a hooked fullscreen game the line is drawn inside its frames: hide the
+    // window so DWM does not have to compose anything over the game.
+    let want_window = !ingame(fps);
+    if want_window != WINDOW_SHOWN.load(Ordering::Relaxed) {
+        WINDOW_SHOWN.store(want_window, Ordering::Relaxed);
+        if want_window {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
 }
+
+static LAST_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static WINDOW_SHOWN: AtomicBool = AtomicBool::new(false);
 
 unsafe fn set_visible(hwnd: HWND, v: bool) {
     VISIBLE.store(v, Ordering::Relaxed);
-    let _ = ShowWindow(hwnd, if v { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    if let Some(s) = shm() {
+        s.visible.store(v as u32, Ordering::Relaxed);
+    }
     if v {
+        // tick() decides between the window and the in-game hook.
+        *LAST_TEXT.lock().unwrap() = None;
         tick(hwnd);
+    } else {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        WINDOW_SHOWN.store(false, Ordering::Relaxed);
     }
 }
 
@@ -482,6 +649,7 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
 
+        create_shm();
         std::thread::spawn(presentmon_thread);
         #[allow(static_mut_refs)]
         {
@@ -498,7 +666,8 @@ fn main() {
         )
         .unwrap();
 
-        tray(hwnd, true);
+        // No tray icon: quit from Task Manager.
+        // tray(hwnd, true);
         SetTimer(Some(hwnd), 1, TICK_MS, None);
         tick(hwnd); // registers Alt+R; starts hidden
 

@@ -1,1 +1,3 @@
 /target
+/hook/target
+*.bak
