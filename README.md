@@ -1,31 +1,37 @@
 # FpsLite
 
-Overlay mínimo para Windows que muestra FPS, uso de GPU, uso de CPU y latencia en una sola línea. Se parece al overlay de rendimiento de NVIDIA, pero ocupa unos 38 MB de memoria en vez de unos 400 MB.
+A tiny performance overlay for Windows that shows FPS, GPU usage, CPU usage and latency on a single line, styled after NVIDIA's performance overlay.
 
 ```
 FPS 144  |  GPU 97 %  |  CPU 23 %  |  LAT 12.3 ms
 ```
 
-## Cómo funciona
+## Why
 
-Los FPS y la latencia los mide PresentMon, de Intel, que lee los eventos de presentación de fotogramas de Windows (ETW). No se inyecta en los juegos, así que no choca con los antitrampas. La latencia es el tiempo desde que el juego empieza un fotograma hasta que llega a la pantalla (`MsCPUBusy + MsUntilDisplayed`).
+I liked NVIDIA's in-game performance overlay but not what it costs. On my PC the NVIDIA Overlay runs as five Chromium (CEF) processes using about 410 MB of RAM, and it brings recording, filters and a whole UI I never open, when I only wanted the line of numbers.
 
-El uso de GPU sale de NVML, la librería que instala el driver de NVIDIA, y el de CPU de `GetSystemTimes`.
+FpsLite draws that line with a single 270 KB executable written in Rust against plain Win32, and leaves the frame measurement to Intel's PresentMon. Together they use about 38 MB, redraw twice per second, and run at below-normal priority so the game gets the CPU first.
 
-Se mide la ventana que tienes delante. Si esa ventana no dibuja por sí misma, como pasa con los navegadores, se usan sus procesos hijos. El overlay es una ventana en capas, siempre encima y transparente a los clics, que se redibuja dos veces por segundo.
+## How it works
 
-## Requisitos
+FPS and latency come from Intel's PresentMon, which reads the frame presentation events that Windows already records (ETW). Nothing is injected into the game, so it doesn't conflict with anti-cheat. Latency is the time from when the game starts a frame until it reaches the screen (`MsCPUBusy + MsUntilDisplayed`), close to what NVIDIA calls render latency.
 
-- Windows 10 u 11.
-- Una gráfica NVIDIA para el uso de GPU. Sin ella sale N/A.
-- `PresentMon.exe` en la misma carpeta que `FpsLite.exe`. Descarga la versión de consola (`PresentMon-x.y.z-x64.exe`) desde las [releases de PresentMon](https://github.com/GameTechDev/PresentMon/releases) y renómbrala.
-- Permisos de administrador, porque PresentMon los necesita para leer los eventos ETW. Sin ellos, FPS y LAT salen como N/A.
+GPU usage comes from NVML, the library installed by the NVIDIA driver. CPU usage comes from `GetSystemTimes`.
 
-## Uso
+FpsLite measures whichever window is in the foreground. If that window doesn't draw itself, as with web browsers, it uses that process's children instead. The overlay is a click-through, always-on-top layered window.
 
-Alt+R muestra u oculta el overlay, que empieza oculto. Para cerrarlo, usa Salir en el icono de la bandeja.
+## Requirements
 
-Para que arranque con Windows sin pedir permisos cada vez, crea una tarea programada que se ejecute al iniciar sesión con privilegios elevados:
+- Windows 10 or 11.
+- An NVIDIA GPU for the GPU reading. Without one it shows N/A.
+- `PresentMon.exe` in the same folder as `FpsLite.exe`. Download the console build (`PresentMon-x.y.z-x64.exe`) from the [PresentMon releases](https://github.com/GameTechDev/PresentMon/releases) and rename it.
+- Administrator rights, because PresentMon needs them to read ETW events. Without them FPS and LAT show N/A.
+
+## Usage
+
+Alt+R shows or hides the overlay, which starts hidden. To quit, right-click the tray icon and choose "Salir" (the menu is in Spanish).
+
+To start it with Windows without a UAC prompt every time, register a scheduled task that runs at logon with highest privileges:
 
 ```powershell
 $exe = "$env:LOCALAPPDATA\Programs\FpsLite\FpsLite.exe"
@@ -37,18 +43,18 @@ Register-ScheduledTask -TaskName FpsLite `
   -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0)
 ```
 
-El overlay de NVIDIA también usa Alt+R. Si lo tienes, desactívalo en la NVIDIA App, en Ajustes > Funciones > Superposición de NVIDIA.
+NVIDIA's overlay also uses Alt+R. If you have it, turn it off in the NVIDIA App under Settings > Features > NVIDIA Overlay.
 
-## Compilar
+## Building
 
 ```
 cargo build --release
 ```
 
-## Limitaciones
+## Limitations
 
-No se ve encima de juegos en pantalla completa exclusiva. Sí se ve en ventana sin bordes, que es lo que usan casi todos los juegos actuales. Solo aparece en el monitor principal.
+It doesn't show on top of games in exclusive fullscreen, only in borderless windowed mode, which is what most current games use. It only appears on the primary monitor.
 
-## Licencia
+## License
 
-MIT. PresentMon es de Intel y tiene su propia licencia, también MIT.
+MIT. PresentMon belongs to Intel and has its own license, also MIT.
