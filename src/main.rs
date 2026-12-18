@@ -1,11 +1,11 @@
-//! FpsLite: overlay mínimo con FPS, GPU, CPU y latencia.
+//! FpsLite: a minimal overlay with FPS, GPU, CPU and latency.
 //!
-//! - FPS y latencia: PresentMon.exe (Intel, junto al .exe) por ETW, sin
-//!   inyectarse en los juegos. Se filtra por el proceso en primer plano.
-//! - GPU: NVML (nvml.dll del driver de NVIDIA).
+//! - FPS and latency: PresentMon.exe (Intel, next to this .exe) via ETW,
+//!   without injecting into games. Filtered to the foreground process.
+//! - GPU: NVML (nvml.dll from the NVIDIA driver).
 //! - CPU: GetSystemTimes.
-//! - Ventana en capas, transparente a los clics, siempre encima.
-//! - Alt+R muestra/oculta. Icono en la bandeja para salir.
+//! - Layered window: click-through, always on top.
+//! - Alt+R shows/hides it. Tray icon to exit.
 #![windows_subsystem = "windows"]
 
 use std::collections::VecDeque;
@@ -56,7 +56,7 @@ fn col(header: &[&str], name: &str) -> Option<usize> {
 
 fn presentmon_thread() {
     let exe = std::env::current_exe().unwrap().with_file_name("PresentMon.exe");
-    // Al cerrar FpsLite, el job mata también a PresentMon.
+    // When FpsLite exits, the job object kills PresentMon too.
     let job = unsafe { CreateJobObjectW(None, None) }.ok();
     if let Some(job) = job {
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -131,7 +131,7 @@ fn presentmon_thread() {
     }
 }
 
-/// Procesos hijos directos de `pid` (p. ej. el proceso GPU de un navegador).
+/// Direct child processes of `pid` (e.g. a browser's GPU process).
 fn children(pid: u32) -> Vec<u32> {
     let mut out = Vec::new();
     unsafe {
@@ -149,7 +149,7 @@ fn children(pid: u32) -> Vec<u32> {
     out
 }
 
-/// FPS y latencia media del último segundo de fotogramas de `pid`, si presenta.
+/// FPS and average latency over the last second of frames from `pid`, if it presents.
 fn stats_for(q: &VecDeque<Frame>, pid: u32) -> Option<(f64, Option<f64>)> {
     let newest = q.iter().rev().find(|f| f.pid == pid)?;
     if newest.at.elapsed() > Duration::from_secs(2) {
@@ -170,7 +170,7 @@ fn stats_for(q: &VecDeque<Frame>, pid: u32) -> Option<(f64, Option<f64>)> {
     (n > 0 && sum > 0.0).then(|| (n as f64 * 1000.0 / sum, (ln > 0).then(|| lsum / ln as f64)))
 }
 
-/// FPS y latencia del proceso en primer plano o, si él no presenta, del hijo que más FPS da.
+/// FPS and latency of the foreground process or, if it does not present, of its busiest child.
 fn frame_stats() -> (Option<f64>, Option<f64>) {
     let hwnd = unsafe { GetForegroundWindow() };
     let mut pid = 0u32;
@@ -244,7 +244,7 @@ impl Cpu {
             let _ = GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user));
         }
         let v = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
-        (v(idle), v(kernel) + v(user)) // kernel incluye idle
+        (v(idle), v(kernel) + v(user)) // kernel time includes idle
     }
     fn usage(&mut self) -> f64 {
         let now = Self::times();
@@ -254,7 +254,7 @@ impl Cpu {
     }
 }
 
-// ---------------------------------------------------------------- dibujo
+// ---------------------------------------------------------------- drawing
 
 struct State {
     gpu: Option<Gpu>,
@@ -267,9 +267,9 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// Una línea al estilo del overlay de NVIDIA, arriba a la derecha:
+/// One line in the style of NVIDIA's overlay, top right:
 /// `FPS 144  |  GPU 97 %  |  CPU 23 %  |  LAT 12.3 ms`
-/// Etiquetas en normal, valores en negrita, sin fondo y con sombra suave.
+/// Regular labels, bold values, no background, soft shadow.
 unsafe fn paint(hwnd: HWND, items: &[(&str, String)]) {
     let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
     let px = |v: f32| (v * scale).round() as i32;
@@ -289,7 +289,7 @@ unsafe fn paint(hwnd: HWND, items: &[(&str, String)]) {
     let bold = mk(FW_BOLD.0 as i32);
     let old_font = SelectObject(mem, regular.into());
 
-    // Segmentos: (texto, negrita, opacidad)
+    // Segments: (text, bold, opacity)
     let mut segs: Vec<(String, bool, f32)> = Vec::new();
     for (i, (label, value)) in items.iter().enumerate() {
         if i > 0 {
@@ -346,7 +346,7 @@ unsafe fn paint(hwnd: HWND, items: &[(&str, String)]) {
     }
     let _ = GdiFlush();
 
-    // Cobertura -> texto blanco con su opacidad + sombra (texto desplazado 1 px y engordado).
+    // Coverage -> white text at its opacity + shadow (text offset by 1 px and dilated).
     let buf = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
     let cov: Vec<f32> = buf.iter().map(|p| (p & 0xFF) as f32 / 255.0).collect();
     let off = px(1.0).max(1);
@@ -370,7 +370,7 @@ unsafe fn paint(hwnd: HWND, items: &[(&str, String)]) {
         }
     }
 
-    // Arriba a la derecha del monitor principal.
+    // Top right of the primary monitor.
     let margin = px(14.0);
     let screen_w = GetSystemMetrics(SM_CXSCREEN);
     let dst = POINT { x: screen_w - w - margin, y: px(10.0) };
@@ -394,7 +394,7 @@ unsafe fn paint(hwnd: HWND, items: &[(&str, String)]) {
 }
 
 unsafe fn tick(hwnd: HWND) {
-    // Alt+R puede estar ocupado (p. ej. por el overlay de NVIDIA): se reintenta.
+    // Alt+R may be taken (e.g. by NVIDIA's overlay): keep retrying.
     if !HOTKEY.load(Ordering::Relaxed) && RegisterHotKey(Some(hwnd), HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, 'R' as u32).is_ok() {
         HOTKEY.store(true, Ordering::Relaxed);
     }
@@ -447,9 +447,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_HOTKEY => set_visible(hwnd, !VISIBLE.load(Ordering::Relaxed)),
         WM_TRAY if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
             let menu = CreatePopupMenu().unwrap();
-            let label = if VISIBLE.load(Ordering::Relaxed) { w!("Ocultar\tAlt+R") } else { w!("Mostrar\tAlt+R") };
+            let label = if VISIBLE.load(Ordering::Relaxed) { w!("Hide\tAlt+R") } else { w!("Show\tAlt+R") };
             let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, label);
-            let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Salir"));
+            let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = SetForegroundWindow(hwnd);
@@ -474,7 +474,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn main() {
     unsafe {
-        // Una sola instancia.
+        // Single instance.
         let _mutex = CreateMutexW(None, true, w!("Local\\FpsLiteSingleton"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
@@ -500,7 +500,7 @@ fn main() {
 
         tray(hwnd, true);
         SetTimer(Some(hwnd), 1, TICK_MS, None);
-        tick(hwnd); // registra Alt+R; empieza oculto
+        tick(hwnd); // registers Alt+R; starts hidden
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {

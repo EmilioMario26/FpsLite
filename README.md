@@ -29,7 +29,7 @@ FpsLite measures whichever window is in the foreground. If that window doesn't d
 
 ## Usage
 
-Alt+R shows or hides the overlay, which starts hidden. To quit, right-click the tray icon and choose "Salir" (the menu is in Spanish).
+Alt+R shows or hides the overlay, which starts hidden. To quit, right-click the tray icon and choose Exit.
 
 To start it with Windows without a UAC prompt every time, register a scheduled task that runs at logon with highest privileges:
 
